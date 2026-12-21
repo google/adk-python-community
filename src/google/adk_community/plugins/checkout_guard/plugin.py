@@ -49,6 +49,12 @@ turn it into a ``Checkout`` with ``from_acp`` or ``from_ucp``.
 
 DEFAULT_MANDATE_STATE_KEY = "checkout_guard:mandate"
 _PENDING_PREFIX = "checkout_guard:pending:"
+_CHECKED_PREFIX = "checkout_guard:checked:"
+_PAID_KEY = "checkout_guard:paid"
+_ALREADY_PAID = (
+    "This exact checkout was already paid earlier in this session. Paying"
+    " again charges the shopper a second time."
+)
 
 
 class CheckoutGuardPlugin(BasePlugin):
@@ -68,6 +74,11 @@ class CheckoutGuardPlugin(BasePlugin):
     approves, the checkout is loaded and checked again, and the tool runs
     only if nothing changed since the shopper saw it.
   * ``allow``: the tool runs.
+
+  The plugin also remembers which checkouts were paid in the session. A new
+  payment call for a checkout that is identical to one already paid is not
+  allowed on its own: the plugin asks the shopper first, so a repeated call
+  cannot charge them twice without a yes.
 
   Every check is deterministic code with no model call, so text a merchant
   puts in the checkout cannot talk its way past it. The plugin fails closed:
@@ -173,19 +184,52 @@ class CheckoutGuardPlugin(BasePlugin):
             ),
             "checkout_guard": verdict.to_dict(),
         }
+      self._mark_checked(tool_context, verdict.digest)
       return None
 
-    if verdict.decision == "confirm":
-      tool_context.request_confirmation(
-          hint=verdict.summary,
-          payload={"checkout_guard": verdict.to_dict()},
-      )
+    already_paid = verdict.digest in (tool_context.state.get(_PAID_KEY) or [])
+    if verdict.decision == "confirm" or already_paid:
+      payload: dict[str, Any] = {"checkout_guard": verdict.to_dict()}
+      hint = verdict.summary
+      if already_paid:
+        payload["already_paid"] = True
+        hint = f"{_ALREADY_PAID} {hint}"
+      tool_context.request_confirmation(hint=hint, payload=payload)
       tool_context.state[pending_key] = verdict.digest
       # The pause is not a result for the model to summarize.
       tool_context.actions.skip_summarization = True
       return {"error": "This payment is waiting for the shopper's approval."}
 
+    self._mark_checked(tool_context, verdict.digest)
     return None
+
+  async def after_tool_callback(
+      self,
+      *,
+      tool: BaseTool,
+      tool_args: dict[str, Any],
+      tool_context: ToolContext,
+      result: dict[str, Any],
+  ) -> Optional[dict]:
+    if tool.name not in self._payment_tools:
+      return None
+    checked_key = f"{_CHECKED_PREFIX}{tool_context.function_call_id}"
+    paid_digest = tool_context.state.get(checked_key)
+    if paid_digest is None:
+      # The guard did not let this call through, so nothing was paid.
+      return None
+    tool_context.state[checked_key] = None
+    if isinstance(result, Mapping) and "error" in result:
+      return None
+    paid = list(tool_context.state.get(_PAID_KEY) or [])
+    paid.append(paid_digest)
+    tool_context.state[_PAID_KEY] = paid
+    return None
+
+  def _mark_checked(self, tool_context: ToolContext, checked: str) -> None:
+    tool_context.state[f"{_CHECKED_PREFIX}{tool_context.function_call_id}"] = (
+        checked
+    )
 
   def _load_mandate(
       self, tool_context: ToolContext

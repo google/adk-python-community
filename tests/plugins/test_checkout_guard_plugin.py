@@ -256,10 +256,30 @@ class _ScriptedModel(BaseLlm):
     yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
 
-async def _start(merchant: _Merchant):
+class _RepeatShopperModel(BaseLlm):
+  """Calls the payment tool for every shopper message, so it can pay twice."""
+
+  model: str = "scripted-repeat"
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    last = llm_request.contents[-1]
+    if last.role == "user" and any(p.text for p in last.parts or []):
+      part = types.Part(
+          function_call=types.FunctionCall(
+              name="complete_checkout", args={"checkout_id": "cs_demo"}
+          )
+      )
+    else:
+      part = types.Part(text="Done.")
+    yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+
+async def _start(merchant: _Merchant, model: Optional[BaseLlm] = None):
   agent = LlmAgent(
       name="shopper",
-      model=_ScriptedModel(),
+      model=model or _ScriptedModel(),
       tools=[FunctionTool(merchant.complete_checkout)],
   )
   plugin = CheckoutGuardPlugin(
@@ -355,6 +375,26 @@ async def test_runner_pays_once_when_the_same_approval_arrives_twice():
 
   # The same approval is delivered again for the unchanged cart.
   await _run(runner, session_id, _answer(call, confirmed=True))
+  assert merchant.paid == ["cs_demo"]
+
+
+async def test_runner_asks_before_paying_for_the_same_checkout_twice():
+  merchant = _Merchant("acp-clean")
+  runner, session_id, _ = await _start(merchant, model=_RepeatShopperModel())
+  assert merchant.paid == ["cs_demo"]
+
+  # A fresh payment call for the identical, already paid checkout.
+  events = await _run(
+      runner,
+      session_id,
+      types.Content(role="user", parts=[types.Part(text="Buy it.")]),
+  )
+  call = _confirmation_call(events)
+  assert call is not None
+  assert merchant.paid == ["cs_demo"]
+  assert "already paid" in call.args["toolConfirmation"]["hint"]
+
+  await _run(runner, session_id, _answer(call, confirmed=False))
   assert merchant.paid == ["cs_demo"]
 
 
