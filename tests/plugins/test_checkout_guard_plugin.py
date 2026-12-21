@@ -345,6 +345,19 @@ async def test_runner_does_not_pay_when_the_shopper_rejects():
   assert any("did not approve" in str(r) for r in responses)
 
 
+async def test_runner_pays_once_when_the_same_approval_arrives_twice():
+  merchant = _Merchant("acp-tip-added")
+  runner, session_id, events = await _start(merchant)
+  call = _confirmation_call(events)
+
+  await _run(runner, session_id, _answer(call, confirmed=True))
+  assert merchant.paid == ["cs_demo"]
+
+  # The same approval is delivered again for the unchanged cart.
+  await _run(runner, session_id, _answer(call, confirmed=True))
+  assert merchant.paid == ["cs_demo"]
+
+
 async def test_runner_refuses_an_approval_replayed_onto_a_changed_cart():
   merchant = _Merchant("acp-tip-added")
   runner, session_id, events = await _start(merchant)
