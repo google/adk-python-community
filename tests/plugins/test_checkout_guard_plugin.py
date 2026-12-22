@@ -43,6 +43,7 @@ from google.adk_community.plugins.checkout_guard import CheckoutGuardPlugin
 from google.adk_community.plugins.checkout_guard import DEFAULT_MANDATE_STATE_KEY
 from google.adk_community.plugins.checkout_guard import from_acp
 from google.adk_community.plugins.checkout_guard import ShopperMandate
+from google.adk_community.plugins.checkout_guard._check import purchase_key
 
 _FIXTURES = Path(__file__).parent / "checkout_guard_fixtures"
 _CONFIRM = "adk_request_confirmation"
@@ -65,6 +66,7 @@ class _Merchant:
     ).isoformat()
     self.mandate = ShopperMandate.from_dict(fx["mandate"])
     self.paid: list[str] = []
+    self.fail = False
 
   async def load(self, args: dict[str, Any], tool_context) -> Any:
     del tool_context
@@ -77,6 +79,8 @@ class _Merchant:
     Args:
       checkout_id: The checkout session id.
     """
+    if self.fail:
+      return {"error": "Card declined."}
     self.paid.append(checkout_id)
     return {"status": "completed", "order_id": "ord_1"}
 
@@ -396,6 +400,99 @@ async def test_runner_asks_before_paying_for_the_same_checkout_twice():
 
   await _run(runner, session_id, _answer(call, confirmed=False))
   assert merchant.paid == ["cs_demo"]
+
+
+def _new_checkout_for_the_same_cart(merchant: _Merchant) -> None:
+  """Reissues the cart the way a merchant would for a second attempt."""
+  merchant.session["id"] = "cs_retry"
+  merchant.session["expires_at"] = (
+      datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)
+  ).isoformat()
+  merchant.session["line_items"][0]["id"] = "li_retry"
+  merchant.session["selected_fulfillment_options"][0]["item_ids"] = ["li_retry"]
+
+
+async def _buy_again(runner, session_id: str) -> list:
+  return await _run(
+      runner,
+      session_id,
+      types.Content(role="user", parts=[types.Part(text="Buy it.")]),
+  )
+
+
+async def _new_session(runner, user_id: str = "u") -> str:
+  session = await runner.session_service.create_session(
+      app_name="shop", user_id=user_id
+  )
+  return session.id
+
+
+@pytest.mark.parametrize("new_session", [False, True])
+async def test_runner_asks_when_a_retry_comes_back_as_a_new_checkout(
+    new_session,
+):
+  merchant = _Merchant("acp-clean")
+  runner, session_id, _ = await _start(merchant, model=_RepeatShopperModel())
+  assert len(merchant.paid) == 1
+
+  _new_checkout_for_the_same_cart(merchant)
+  if new_session:
+    session_id = await _new_session(runner)
+  call = _confirmation_call(await _buy_again(runner, session_id))
+  assert call is not None
+  assert "already paid" in call.args["toolConfirmation"]["hint"]
+  assert len(merchant.paid) == 1
+
+  # An intentional second purchase still goes through once approved.
+  await _run(runner, session_id, _answer(call, confirmed=True))
+  assert len(merchant.paid) == 2
+
+
+async def test_runner_does_not_ask_for_a_different_quantity():
+  merchant = _Merchant("acp-clean")
+  merchant.mandate = ShopperMandate(max_total=50000, currency="USD")
+  runner, session_id, _ = await _start(merchant, model=_RepeatShopperModel())
+  line = merchant.session["line_items"][0]
+  line["quantity"] = 2
+  for total in line["totals"]:
+    total["amount"] = 17800
+  for total in merchant.session["totals"]:
+    if total["type"] in ("subtotal", "total"):
+      total["amount"] += 8900
+  assert _confirmation_call(await _buy_again(runner, session_id)) is None
+  assert len(merchant.paid) == 2
+
+
+async def test_runner_does_not_remember_a_payment_that_returned_an_error():
+  merchant = _Merchant("acp-clean")
+  merchant.fail = True
+  runner, session_id, _ = await _start(merchant, model=_RepeatShopperModel())
+  assert merchant.paid == []
+
+  merchant.fail = False
+  assert _confirmation_call(await _buy_again(runner, session_id)) is None
+  assert len(merchant.paid) == 1
+
+
+@pytest.mark.parametrize("hours_ago, asks", [(23, True), (25, False)])
+async def test_a_paid_purchase_is_remembered_for_the_repeat_window(
+    hours_ago, asks
+):
+  merchant = _Merchant("acp-clean")
+  plugin = CheckoutGuardPlugin(
+      payment_tools={"complete_checkout": merchant.load},
+      mandate=merchant.mandate,
+  )
+  paid_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+      hours=hours_ago
+  )
+  key = purchase_key(await merchant.load({"checkout_id": "cs_demo"}, None))
+  ctx = _FakeToolContext(
+      state={"user:checkout_guard:paid": {key: paid_at.isoformat()}}
+  )
+  response = await _before(plugin, ctx)
+  assert (response is not None) == asks
+  assert (ctx.requested is not None) == asks
 
 
 async def test_runner_refuses_an_approval_replayed_onto_a_changed_cart():

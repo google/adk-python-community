@@ -70,6 +70,13 @@ passed to the plugin.
 
 A missing mandate or a checkout that cannot be loaded blocks the payment.
 
+The plugin also remembers what each user paid for, across their sessions. If
+the same items, quantities and delivery postal code come up for payment at the
+same merchant within 24 hours (`repeat_window`), it asks the shopper first,
+even when the merchant issued a new checkout id. This does not replace the
+merchant's idempotency key: a payment that returned an error is not
+remembered, and two calls running at the same time do not see each other.
+
 ## Run the sample
 
 The sample merchant has three checkouts: `cs_clean` (pays), `cs_tip` (asks

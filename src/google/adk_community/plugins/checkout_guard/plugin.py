@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import datetime
 import inspect
 import logging
 from typing import Any
@@ -31,6 +32,7 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 
 from ._check import check
+from ._check import purchase_key
 from ._models import Checkout
 from ._models import ShopperMandate
 from ._models import Verdict
@@ -50,9 +52,10 @@ turn it into a ``Checkout`` with ``from_acp`` or ``from_ucp``.
 DEFAULT_MANDATE_STATE_KEY = "checkout_guard:mandate"
 _PENDING_PREFIX = "checkout_guard:pending:"
 _CHECKED_PREFIX = "checkout_guard:checked:"
-_PAID_KEY = "checkout_guard:paid"
+# ADK shares "user:" state across all sessions of the same user in the app.
+_PAID_KEY = "user:checkout_guard:paid"
 _ALREADY_PAID = (
-    "This exact checkout was already paid earlier in this session. Paying"
+    "The same items were already paid for at this merchant recently. Paying"
     " again charges the shopper a second time."
 )
 
@@ -75,10 +78,13 @@ class CheckoutGuardPlugin(BasePlugin):
     only if nothing changed since the shopper saw it.
   * ``allow``: the tool runs.
 
-  The plugin also remembers which checkouts were paid in the session. A new
-  payment call for a checkout that is identical to one already paid is not
-  allowed on its own: the plugin asks the shopper first, so a repeated call
-  cannot charge them twice without a yes.
+  The plugin also remembers what each user paid for, across their sessions. A
+  payment for the same items, quantities and delivery postal code at the same
+  merchant within ``repeat_window`` is not allowed on its own: the plugin asks
+  the shopper first. This holds when the merchant issued a new checkout id,
+  new line ids or a new expiry for the second attempt. It does not replace the
+  merchant's idempotency key: a payment that returned an error or raised is not
+  remembered, and two calls that run at the same time do not see each other.
 
   Every check is deterministic code with no model call, so text a merchant
   puts in the checkout cannot talk its way past it. The plugin fails closed:
@@ -93,6 +99,8 @@ class CheckoutGuardPlugin(BasePlugin):
       ``ShopperMandate.to_dict``). It takes precedence over ``mandate``, so an
       app can set a mandate per shopper or per session.
     skip_rules: Rule ids to leave out, for example ``("FP103",)``.
+    repeat_window: How long a paid purchase is remembered. Buying the same
+      items again after this does not ask. Zero turns the check off.
     name: The plugin name.
 
   Example::
@@ -115,6 +123,7 @@ class CheckoutGuardPlugin(BasePlugin):
       mandate: Optional[ShopperMandate] = None,
       mandate_state_key: str = DEFAULT_MANDATE_STATE_KEY,
       skip_rules: Iterable[str] = (),
+      repeat_window: datetime.timedelta = datetime.timedelta(hours=24),
       name: str = "checkout_guard",
   ) -> None:
     super().__init__(name=name)
@@ -124,6 +133,7 @@ class CheckoutGuardPlugin(BasePlugin):
     self._mandate = mandate
     self._mandate_state_key = mandate_state_key
     self._skip_rules = tuple(skip_rules)
+    self._repeat_window = repeat_window
 
   async def before_tool_callback(
       self,
@@ -184,10 +194,11 @@ class CheckoutGuardPlugin(BasePlugin):
             ),
             "checkout_guard": verdict.to_dict(),
         }
-      self._mark_checked(tool_context, verdict.digest)
+      self._mark_checked(tool_context, purchase_key(checkout))
       return None
 
-    already_paid = verdict.digest in (tool_context.state.get(_PAID_KEY) or [])
+    purchase = purchase_key(checkout)
+    already_paid = purchase in self._recently_paid(tool_context)
     if verdict.decision == "confirm" or already_paid:
       payload: dict[str, Any] = {"checkout_guard": verdict.to_dict()}
       hint = verdict.summary
@@ -200,7 +211,7 @@ class CheckoutGuardPlugin(BasePlugin):
       tool_context.actions.skip_summarization = True
       return {"error": "This payment is waiting for the shopper's approval."}
 
-    self._mark_checked(tool_context, verdict.digest)
+    self._mark_checked(tool_context, purchase)
     return None
 
   async def after_tool_callback(
@@ -214,22 +225,33 @@ class CheckoutGuardPlugin(BasePlugin):
     if tool.name not in self._payment_tools:
       return None
     checked_key = f"{_CHECKED_PREFIX}{tool_context.function_call_id}"
-    paid_digest = tool_context.state.get(checked_key)
-    if paid_digest is None:
+    purchase = tool_context.state.get(checked_key)
+    if purchase is None:
       # The guard did not let this call through, so nothing was paid.
       return None
     tool_context.state[checked_key] = None
     if isinstance(result, Mapping) and "error" in result:
       return None
-    paid = list(tool_context.state.get(_PAID_KEY) or [])
-    paid.append(paid_digest)
+    # Rebuilt from the recent purchases only, so the record does not grow.
+    paid = self._recently_paid(tool_context)
+    paid[purchase] = _now().isoformat()
     tool_context.state[_PAID_KEY] = paid
     return None
 
-  def _mark_checked(self, tool_context: ToolContext, checked: str) -> None:
+  def _mark_checked(self, tool_context: ToolContext, purchase: str) -> None:
     tool_context.state[f"{_CHECKED_PREFIX}{tool_context.function_call_id}"] = (
-        checked
+        purchase
     )
+
+  def _recently_paid(self, tool_context: ToolContext) -> dict[str, str]:
+    """Returns the purchases paid within the window, with their times."""
+    oldest = _now() - self._repeat_window
+    paid = tool_context.state.get(_PAID_KEY) or {}
+    return {
+        purchase: at
+        for purchase, at in paid.items()
+        if datetime.datetime.fromisoformat(at) > oldest
+    }
 
   def _load_mandate(
       self, tool_context: ToolContext
@@ -242,6 +264,10 @@ class CheckoutGuardPlugin(BasePlugin):
     if not isinstance(stored, Mapping):
       raise TypeError(f"expected a dict, got {type(stored).__name__}")
     return ShopperMandate.from_dict(stored)
+
+
+def _now() -> datetime.datetime:
+  return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _blocked(verdict: Verdict) -> dict[str, Any]:

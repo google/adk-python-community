@@ -102,6 +102,30 @@ def verify_unchanged(
   return digest(checkout) == want
 
 
+def purchase_key(checkout: Checkout) -> str:
+  """SHA-256 over what is being bought, to recognize a repeated purchase.
+
+  Unlike ``digest``, it ignores everything a merchant may change when the same
+  cart is checked out again: line ids, expiry, status, prices and texts. Two
+  checkouts share a key when the merchant, the items with their quantities and
+  the delivery postal code are the same.
+  """
+  items: dict[str, int] = {}
+  for line in checkout.lines:
+    item = line.sku or line.title
+    items[item] = items.get(item, 0) + line.quantity
+  key: dict[str, Any] = {
+      "merchant": checkout.merchant,
+      "items": items,
+      "ship_to": checkout.ship_to_postal_code,
+  }
+  if not items:
+    # Nothing says what is being bought, so fall back to the amount.
+    key["total"] = [checkout.total, checkout.currency]
+  canonical = json.dumps(key, sort_keys=True, ensure_ascii=False)
+  return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _drop_none(value: Any) -> Any:
   if isinstance(value, dict):
     return {k: _drop_none(v) for k, v in value.items() if v is not None}
