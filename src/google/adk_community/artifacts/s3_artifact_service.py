@@ -296,9 +296,17 @@ class S3ArtifactService(BaseArtifactService):
     )
     # Return Part.from_text for text content types so consumers can
     # check ``part.text`` consistently.  Fall back to from_bytes for
-    # binary content.
+    # binary content, including text/* bytes that are not valid UTF-8.
     if content_type.startswith("text/"):
-      return types.Part.from_text(text=data.decode("utf-8"))
+      try:
+        return types.Part.from_text(text=data.decode("utf-8"))
+      except UnicodeDecodeError:
+        logger.debug(
+            "Artifact %s has content type %s but is not valid UTF-8; "
+            "returning it as inline data.",
+            filename,
+            content_type,
+        )
     return types.Part.from_bytes(data=data, mime_type=content_type)
 
   @override

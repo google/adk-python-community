@@ -654,3 +654,29 @@ async def test_save_artifact_version_conflict_retry(mock_s3_service):
       artifact=artifact,
   )
   assert v1 == 1
+
+
+@pytest.mark.asyncio
+async def test_load_text_mime_type_with_non_utf8_bytes(mock_s3_service):
+  """text/* artifacts whose bytes are not valid UTF-8 load as inline data."""
+  data = "café,naïve\n".encode("latin-1")
+  artifact = types.Part.from_bytes(data=data, mime_type="text/csv")
+
+  await mock_s3_service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="123",
+      filename="legacy.csv",
+      artifact=artifact,
+  )
+
+  loaded = await mock_s3_service.load_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="123",
+      filename="legacy.csv",
+  )
+  assert loaded is not None
+  assert loaded.text is None
+  assert loaded.inline_data.data == data
+  assert loaded.inline_data.mime_type == "text/csv"
